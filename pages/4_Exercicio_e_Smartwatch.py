@@ -166,7 +166,9 @@ with st.expander("📋 Como exportar seus dados do Samsung Health", expanded=Fal
 5. Selecione o período desejado e toque em **Solicitar dados**
 6. O Samsung irá preparar o arquivo (pode levar alguns minutos)
 7. Quando pronto, você receberá uma notificação — toque nela para **baixar o arquivo ZIP**
-8. Transfira o ZIP para o computador e faça o upload abaixo
+8. Faça o upload do ZIP abaixo (funciona direto pelo navegador do celular)
+
+> **Importante:** a importação compara sessão por sessão (data + tipo). Só entram as sessões que ainda faltam — um mesmo dia pode ter musculação, caminhada, bicicleta etc. Nada do que já está registrado é alterado.
 
 > **Dica:** O arquivo exportado tem nome como `com.samsung.shealth.YYYYMMDD.zip`
 """)
@@ -192,7 +194,11 @@ if uploaded_zip is not None:
         )
     else:
         # Tabela de exercícios encontrados
-        existing_keys = {(e["date"], e["type"]) for e in exercises}
+        # Compara sessão a sessão por (data, tipo): se o sistema já tem N sessões de um
+        # tipo num dia, as N primeiras do arquivo são consideradas já registradas e só
+        # as excedentes entram. Nada do que já existe é alterado.
+        from collections import Counter as _Counter
+        existing_counts = _Counter((e["date"], e["type"]) for e in exercises)
 
         tab_ex, tab_steps = st.tabs([
             f"🏋️ Exercícios ({len(exercise_rows)} encontrados)",
@@ -202,16 +208,21 @@ if uploaded_zip is not None:
         with tab_ex:
             if exercise_rows:
                 df_ex_imp = pd.DataFrame(exercise_rows)
-                df_ex_imp["ja_existe"] = df_ex_imp.apply(
-                    lambda r: (r["date"], r["type"]) in existing_keys, axis=1
-                )
+                df_ex_imp = df_ex_imp.sort_values(["date", "type", "duration_min"], ascending=[True, True, False]).reset_index(drop=True)
+                _ordem = df_ex_imp.groupby(["date", "type"]).cumcount()
+                df_ex_imp["ja_existe"] = [
+                    i < existing_counts.get((d, t), 0)
+                    for i, d, t in zip(_ordem, df_ex_imp["date"], df_ex_imp["type"])
+                ]
                 df_ex_imp["data_br"] = pd.to_datetime(df_ex_imp["date"]).dt.strftime("%d/%m/%Y")
 
                 novos = df_ex_imp[~df_ex_imp["ja_existe"]]
                 duplicados = df_ex_imp[df_ex_imp["ja_existe"]]
 
                 if not novos.empty:
-                    st.success(f"**{len(novos)} sessão(ões) nova(s)** prontas para importar:")
+                    st.success(
+                        f"**{len(novos)} sessão(ões) faltando** em **{novos['date'].nunique()} dia(s)** prontas para importar:"
+                    )
                     df_show = novos[["data_br", "type", "duration_min", "calories_burned", "steps", "heart_rate"]].copy()
                     df_show.columns = ["Data", "Tipo", "Duração (min)", "Calorias", "Passos", "FC média (bpm)"]
                     st.dataframe(df_show, use_container_width=True, hide_index=True)
@@ -234,10 +245,10 @@ if uploaded_zip is not None:
                         st.success(f"✅ {len(novos)} sessão(ões) importada(s) com sucesso!")
                         st.rerun()
                 else:
-                    st.info("Todos os exercícios encontrados já estão registrados.")
+                    st.info("Todas as sessões encontradas no arquivo já estão registradas.")
 
                 if not duplicados.empty:
-                    with st.expander(f"⚠️ {len(duplicados)} registro(s) já existente(s) — clique para ver"):
+                    with st.expander(f"⚠️ {len(duplicados)} sessão(ões) já registrada(s) — serão ignoradas"):
                         df_dup = duplicados[["data_br", "type", "duration_min", "calories_burned"]].copy()
                         df_dup.columns = ["Data", "Tipo", "Duração (min)", "Calorias"]
                         st.dataframe(df_dup, use_container_width=True, hide_index=True)

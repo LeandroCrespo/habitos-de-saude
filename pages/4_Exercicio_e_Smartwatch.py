@@ -1,8 +1,10 @@
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import zipfile
+import csv as _csv
+import re
 import json as _json
 import io
 import sys
@@ -44,8 +46,11 @@ def _samsung_type_name(code):
 
 def _parse_samsung_dt(s):
     s = str(s).strip().replace("Z", "+0000")
+    if not s:
+        return None
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
-                "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+                "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
@@ -53,72 +58,110 @@ def _parse_samsung_dt(s):
     return None
 
 
-def _parse_samsung_zip(file_bytes):
-    """Lê ZIP do Samsung Health; retorna (steps_rows, exercise_rows)."""
+def _apply_offset(dt, offset):
+    """Converte horário UTC do Samsung para o local usando time_offset (ex.: 'UTC-0300')."""
+    m = re.match(r"UTC([+-])(\d{2})(\d{2})", str(offset or "").strip())
+    if not m or dt is None:
+        return dt
+    delta = timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+    return dt + delta if m.group(1) == "+" else dt - delta
+
+
+def _col(r, name):
+    """Valor da coluna `name`, aceitando nomes com prefixo (com.samsung.health.exercise.name)."""
+    for k, v in r.items():
+        if k and (k == name or k.endswith("." + name)) and v not in (None, ""):
+            return v
+    return None
+
+
+def _num(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _read_samsung_csv(data):
+    """CSV do Samsung: 1ª linha é metadado, 2ª é o cabeçalho."""
+    text = data.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return []
+    return list(_csv.DictReader(io.StringIO("\n".join(lines[1:]))))
+
+
+def _read_samsung_json(data):
+    try:
+        records = _json.loads(data.decode("utf-8-sig", errors="replace"))
+    except Exception:
+        return []
+    if isinstance(records, dict):
+        records = records.get("data", [])
+    return records if isinstance(records, list) else []
+
+
+def _expand_files(files):
+    """files: lista de (nome, bytes). Abre ZIPs e devolve lista plana de (nome, bytes)."""
+    out = []
+    for name, data in files:
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for n in zf.namelist():
+                    if n.lower().endswith((".csv", ".json")):
+                        out.append((n, zf.read(n)))
+        else:
+            out.append((name, data))
+    return out
+
+
+_RE_EXERCISE = re.compile(r"shealth\.exercise\.\d+\.(csv|json)$", re.I)
+_RE_STEPS = re.compile(r"(pedometer_day_summary|step_daily_trend)[^/]*\.(csv|json)$", re.I)
+
+
+def _parse_samsung_files(files):
+    """Lê arquivos exportados do Samsung Health (ZIP, CSV ou JSON).
+    Retorna (steps_rows, exercise_rows)."""
     steps_map = {}
     exercise_rows = []
 
-    with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
-        for name in zf.namelist():
-            base = name.split("/")[-1]
+    for name, data in _expand_files(files):
+        base = name.replace("\\", "/").split("/")[-1]
+        reader = _read_samsung_csv if base.lower().endswith(".csv") else _read_samsung_json
 
-            # ── Passos diários ──────────────────────────────────────────
-            if "step_daily_trend" in base and base.endswith(".json"):
-                with zf.open(name) as f:
-                    try:
-                        records = _json.load(f)
-                    except Exception:
-                        continue
-                if isinstance(records, dict):
-                    records = records.get("data", [])
-                for r in records:
-                    day_key   = next((k for k in r if "day_time" in k or "create_time" in k), None)
-                    count_key = next((k for k in r if k.endswith(".count")), None)
-                    cal_key   = next((k for k in r if k.endswith(".calorie")), None)
-                    if not day_key or not count_key:
-                        continue
-                    dt = _parse_samsung_dt(r[day_key])
-                    if not dt:
-                        continue
-                    d = dt.date().isoformat()
-                    steps = int(r.get(count_key, 0))
-                    cals  = round(float(r.get(cal_key, 0)))
-                    if d in steps_map:
-                        steps_map[d]["steps"] += steps
-                        steps_map[d]["calories"] += cals
-                    else:
-                        steps_map[d] = {"date": d, "steps": steps, "calories": cals}
+        # ── Passos diários ──────────────────────────────────────────────
+        if _RE_STEPS.search(base):
+            for r in reader(data):
+                dt = _parse_samsung_dt(_col(r, "day_time") or _col(r, "create_time") or "")
+                if not dt:
+                    continue
+                d = dt.date().isoformat()
+                steps = int(_num(_col(r, "step_count") or _col(r, "count")))
+                cals = round(_num(_col(r, "calorie")))
+                # Celular e relógio geram linhas separadas do mesmo dia: fica a maior
+                if d not in steps_map or steps > steps_map[d]["steps"]:
+                    steps_map[d] = {"date": d, "steps": steps, "calories": cals}
 
-            # ── Sessões de exercício ────────────────────────────────────
-            elif "shealth.exercise" in base and base.endswith(".json"):
-                with zf.open(name) as f:
-                    try:
-                        records = _json.load(f)
-                    except Exception:
-                        continue
-                if isinstance(records, dict):
-                    records = records.get("data", [])
-                for r in records:
-                    type_key  = next((k for k in r if k.endswith(".exercise_type")), None)
-                    start_key = next((k for k in r if k.endswith(".start_time")), None)
-                    dur_key   = next((k for k in r if k.endswith(".duration")), None)
-                    cal_key   = next((k for k in r if k.endswith(".calorie")), None)
-                    step_key  = next((k for k in r if k.endswith(".count")), None)
-                    hr_key    = next((k for k in r if "mean_heart_rate" in k), None)
-                    if not start_key or not dur_key:
-                        continue
-                    dt = _parse_samsung_dt(r[start_key])
-                    if not dt:
-                        continue
-                    dur_min = max(1, round(int(r.get(dur_key, 60000)) / 60000))
-                    exercise_rows.append({
-                        "date":            dt.date().isoformat(),
-                        "type":            _samsung_type_name(r.get(type_key, 0)),
-                        "duration_min":    dur_min,
-                        "calories_burned": round(float(r.get(cal_key, 0))),
-                        "steps":           int(r.get(step_key, 0)),
-                        "heart_rate":      int(r.get(hr_key, 0)) if hr_key and r.get(hr_key) else 0,
-                    })
+        # ── Sessões de exercício ────────────────────────────────────────
+        elif _RE_EXERCISE.search(base):
+            for r in reader(data):
+                dt = _parse_samsung_dt(_col(r, "start_time") or "")
+                dur = _col(r, "duration")
+                if not dt or dur is None:
+                    continue
+                dt = _apply_offset(dt, _col(r, "time_offset"))
+                hr = _num(_col(r, "mean_heart_rate"))
+                dist_m = _num(_col(r, "distance"))
+                exercise_rows.append({
+                    "date":            dt.date().isoformat(),
+                    "start":           dt.strftime("%H:%M"),
+                    "type":            _samsung_type_name(_col(r, "exercise_type") or 0),
+                    "duration_min":    max(1, round(_num(dur, 60000) / 60000)),
+                    "calories_burned": round(_num(_col(r, "calorie"))),
+                    "steps":           int(_num(_col(r, "count"))),
+                    "distance_km":     round(dist_m / 1000, 2) if dist_m else 0.0,
+                    "heart_rate":      int(hr) if hr else 0,
+                })
 
     return list(steps_map.values()), exercise_rows
 
@@ -173,16 +216,17 @@ with st.expander("📋 Como exportar seus dados do Samsung Health", expanded=Fal
 > **Dica:** O arquivo exportado tem nome como `com.samsung.shealth.YYYYMMDD.zip`
 """)
 
-uploaded_zip = st.file_uploader(
-    "Selecione o arquivo ZIP exportado do Samsung Health:",
-    type=["zip"],
+uploaded_files = st.file_uploader(
+    "Selecione os arquivos exportados do Samsung Health (ZIP, ou os CSVs de exercício e passos):",
+    type=["zip", "csv", "json"],
+    accept_multiple_files=True,
     key="samsung_zip_upload",
 )
 
-if uploaded_zip is not None:
-    with st.spinner("Lendo o arquivo ZIP..."):
+if uploaded_files:
+    with st.spinner("Lendo os arquivos..."):
         try:
-            steps_rows, exercise_rows = _parse_samsung_zip(uploaded_zip.read())
+            steps_rows, exercise_rows = _parse_samsung_files([(f.name, f.getvalue()) for f in uploaded_files])
         except Exception as e:
             st.error(f"Erro ao ler o arquivo: {e}")
             steps_rows, exercise_rows = [], []
@@ -190,7 +234,7 @@ if uploaded_zip is not None:
     if not steps_rows and not exercise_rows:
         st.warning(
             "Nenhum dado de passos ou exercícios encontrado no arquivo. "
-            "Verifique se o ZIP é uma exportação válida do Samsung Health."
+            "Envie o arquivo `com.samsung.shealth.exercise.<data>.csv` (exercícios) ou o ZIP completo da exportação do Samsung Health."
         )
     else:
         # Tabela de exercícios encontrados
@@ -223,8 +267,8 @@ if uploaded_zip is not None:
                     st.success(
                         f"**{len(novos)} sessão(ões) faltando** em **{novos['date'].nunique()} dia(s)** prontas para importar:"
                     )
-                    df_show = novos[["data_br", "type", "duration_min", "calories_burned", "steps", "heart_rate"]].copy()
-                    df_show.columns = ["Data", "Tipo", "Duração (min)", "Calorias", "Passos", "FC média (bpm)"]
+                    df_show = novos[["data_br", "start", "type", "duration_min", "calories_burned", "distance_km", "steps", "heart_rate"]].copy()
+                    df_show.columns = ["Data", "Início", "Tipo", "Duração (min)", "Calorias", "Distância (km)", "Passos", "FC média (bpm)"]
                     st.dataframe(df_show, use_container_width=True, hide_index=True)
 
                     if st.button("💾 Importar sessões de exercício", type="primary", key="btn_import_ex"):
@@ -238,6 +282,7 @@ if uploaded_zip is not None:
                                 "duration_min":   int(row["duration_min"]),
                                 "calories_burned": int(row["calories_burned"]),
                                 "steps":          int(row["steps"]),
+                                "distance_km":    float(row["distance_km"]),
                                 "sleep_score":    0,
                                 "notes":          f"Importado Samsung Health (FC: {int(row['heart_rate'])} bpm)" if row["heart_rate"] else "Importado Samsung Health",
                             })
